@@ -81,14 +81,6 @@ function duration(minutes) {
   return [d && `${d}d`, h && `${h}h`, min && `${min}m`].filter(Boolean).slice(0, 2).join(" ");
 }
 
-function relative(iso) {
-  const mins = Math.round((Date.now() - new Date(iso).getTime()) / 60_000);
-  if (mins < 1) return "just now";
-  if (mins < 60) return `${mins} min ago`;
-  const hours = Math.round(mins / 60);
-  return hours < 24 ? `${hours} h ago` : `${Math.round(hours / 24)} d ago`;
-}
-
 function esc(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 }
@@ -230,6 +222,22 @@ function impactOf(inc) {
   return incidentMinutes(inc) >= MAJOR_MINUTES ? "major" : "partial";
 }
 
+// history/ is only as fresh as Upptime's last run (hours apart on GitHub's free
+// tier), so incidents win: an open one marks its component, and one closed
+// after the component's last recorded check clears a stale "down".
+function applyIncidentStatus(components, incidents) {
+  for (const c of components) {
+    const own = incidents.filter((i) => i.slug === c.slug);
+    const open = own.filter((i) => !i.closedAt);
+    if (open.length) {
+      if (open.some((i) => !i.degraded)) c.status = "down";
+      else if (c.status !== "down") c.status = "degraded";
+    } else if (c.status !== "up" && c.lastUpdated && own.some((i) => new Date(i.closedAt) > new Date(c.lastUpdated))) {
+      c.status = "up";
+    }
+  }
+}
+
 // Open incidents keep accruing downtime after summary.json was built.
 function addOpenIncidentMinutes(components, incidents) {
   const todayStart = utcMidnight(new Date());
@@ -293,24 +301,30 @@ function renderBanner() {
   const comps = state.components;
   const down = comps.filter((c) => c.status === "down");
   const degraded = comps.filter((c) => c.status === "degraded");
+  // An open incident with no component label still means something is wrong.
+  const other = state.incidents.filter((i) => !i.closedAt && !i.slug);
   let tone, title;
   if (down.length === comps.length) {
     tone = "major";
     title = "Major outage";
   } else if (down.length) {
-    tone = "partial";
+    tone = "major";
     title = down.length === 1 ? `${down[0].name} is unavailable` : "Partial outage";
   } else if (degraded.length) {
     tone = "degraded";
     title = "Degraded performance";
+  } else if (other.length) {
+    tone = "partial";
+    title = other.length === 1 ? "Active incident" : "Active incidents";
   } else {
     tone = "up";
     title = "All systems operational";
   }
   el.className = `banner banner--${tone}`;
   $("#banner-title").textContent = title;
-  const last = comps.map((c) => c.lastUpdated).filter(Boolean).sort().pop();
-  $("#banner-sub").textContent = last ? `Updated ${relative(last)}` : "";
+  // No "updated" time: history/ is saved about once a day while all is well, so
+  // it is not when the last check ran. The footer says when the page refreshed.
+  $("#banner-sub").textContent = "";
 }
 
 function renderActive() {
@@ -319,7 +333,7 @@ function renderActive() {
   el.hidden = open.length === 0;
   el.innerHTML = open
     .map((inc) => {
-      const tone = impactOf(inc) === "major" ? "var(--major)" : "var(--partial)";
+      const tone = inc.slug && !inc.degraded ? "var(--major)" : "var(--partial)";
       return `<article class="active-card" style="--tone:${tone}">
         <h3><a href="#incident-${inc.number}">${esc(incidentTitle(inc))}</a></h3>
         <p class="muted" style="margin:4px 0 0;font-size:14px">Investigating since ${esc(stamp(inc.createdAt))} · ongoing for ${duration(incidentMinutes(inc))}</p>
@@ -599,6 +613,7 @@ async function refresh() {
     state.incidentsError = true;
   }
 
+  applyIncidentStatus(state.components, state.incidents);
   addOpenIncidentMinutes(state.components, state.incidents);
   hideTooltip();
   renderBanner();
