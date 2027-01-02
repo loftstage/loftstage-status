@@ -45,6 +45,9 @@ const COMPONENTS = [
 const DAY_MS = 86_400_000;
 const PAST_INCIDENT_DAYS = 15;
 const REFRESH_MS = 5 * 60_000;
+// While an incident is open. One GitHub API request per refresh (comments only
+// when an issue changed), so this stays well under 60 an hour per visitor IP.
+const INCIDENT_REFRESH_MS = 2 * 60_000;
 // A day with any downtime is a partial outage; this much or more is major.
 const MAJOR_MINUTES = 30;
 
@@ -168,12 +171,13 @@ async function loadIncidents() {
   return issues
     .filter((i) => !i.pull_request)
     .map((i) => {
-      const slug = i.labels.map((l) => l.name).find((n) => slugs.has(n)) || null;
+      const own = i.labels.map((l) => l.name).filter((n) => slugs.has(n));
       const auto = /was \*\*down\*\*|was \*\*degraded\*\*/.test(i.body || "");
       return {
         number: i.number,
         url: i.html_url,
-        slug,
+        slug: own[0] || null,
+        slugs: own, // one incident can cover several components
         auto,
         degraded: /degraded/i.test(i.title),
         title: i.title.replace(/^[\p{Extended_Pictographic}️\s]+/u, ""),
@@ -227,7 +231,7 @@ function impactOf(inc) {
 // after the component's last recorded check clears a stale "down".
 function applyIncidentStatus(components, incidents) {
   for (const c of components) {
-    const own = incidents.filter((i) => i.slug === c.slug);
+    const own = incidents.filter((i) => i.slugs.includes(c.slug));
     const open = own.filter((i) => !i.closedAt);
     if (open.length) {
       if (open.some((i) => !i.degraded)) c.status = "down";
@@ -242,13 +246,13 @@ function applyIncidentStatus(components, incidents) {
 function addOpenIncidentMinutes(components, incidents) {
   const todayStart = utcMidnight(new Date());
   for (const inc of incidents) {
-    if (inc.closedAt || !inc.slug) continue;
-    const c = components.find((x) => x.slug === inc.slug);
-    if (!c) continue;
+    if (inc.closedAt) continue;
     const from = Math.max(new Date(inc.createdAt).getTime(), todayStart);
     const mins = Math.round((Date.now() - from) / 60_000);
     const key = dayKey(todayStart);
-    c.dailyMinutesDown[key] = Math.min(1440, Math.max(c.dailyMinutesDown[key] || 0, mins));
+    for (const c of components.filter((x) => inc.slugs.includes(x.slug))) {
+      c.dailyMinutesDown[key] = Math.min(1440, Math.max(c.dailyMinutesDown[key] || 0, mins));
+    }
   }
 }
 
@@ -287,7 +291,7 @@ function buildDays(c, n) {
 
 function relatedIncidents(slug, t) {
   return state.incidents.filter((inc) => {
-    if (inc.slug !== slug) return false;
+    if (!inc.slugs.includes(slug)) return false;
     const s = new Date(inc.createdAt).getTime();
     const e = inc.closedAt ? new Date(inc.closedAt).getTime() : Date.now();
     return s < t + DAY_MS && e >= t;
@@ -309,7 +313,9 @@ function renderBanner() {
     title = "Major outage";
   } else if (down.length) {
     tone = "major";
-    title = down.length === 1 ? `${down[0].name} is unavailable` : "Partial outage";
+    if (down.length === 1) title = `${down[0].name} is unavailable`;
+    else if (down.length === 2) title = `${down[0].name} and ${down[1].name} are unavailable`;
+    else title = "Partial outage";
   } else if (degraded.length) {
     tone = "degraded";
     title = "Degraded performance";
@@ -643,5 +649,7 @@ window.addEventListener("resize", () => {
 });
 
 wireTooltips();
-refresh();
-setInterval(() => document.visibilityState === "visible" && refresh(), REFRESH_MS);
+(async function loop() {
+  if (document.visibilityState === "visible" || !state.components.length) await refresh().catch(console.error);
+  setTimeout(loop, state.incidents.some((i) => !i.closedAt) ? INCIDENT_REFRESH_MS : REFRESH_MS);
+})();
